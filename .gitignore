@@ -225,3 +225,14 @@ __marimo__/
 # Instructor-only source of the data format document (not shared with students)
 data_format_md/
 data_format_md.zip
+
+# --- project specific ---
+# personal study notes (not part of the submission)
+CALISMA_REHBERI.md
+STUDY_GUIDE.md
+AI_USAGE.md
+# original PDF copied from ODTUClass (same file is in docs/)
+EE471 2026 Fall Project Definition.pdf
+# keep the built exe in the repository root, ignore PyInstaller folders
+dist/
+build/

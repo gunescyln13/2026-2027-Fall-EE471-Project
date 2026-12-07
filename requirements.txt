@@ -1,0 +1,6 @@
+numpy>=1.26
+PySide6-Essentials>=6.6
+openpyxl>=3.1
+# development / build only
+pytest>=8
+pyinstaller>=6

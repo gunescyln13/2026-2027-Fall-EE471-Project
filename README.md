@@ -1,87 +1,95 @@
-# EE471 Power System Analysis I — 2026–2027 Fall Term Project
+# EE471 Load Flow Tool
 
-Template repository for the EE471 term project: a general-purpose **Newton–Raphson load flow** tool with a user interface, written in **Python 3.11 or higher**.
+EE471 Power System Analysis I (2026–2027 Fall) term project. It is a general-purpose **Newton–Raphson load flow** tool with a graphical user interface, written in Python 3.11+.
 
-## Project summary
+The tool reads cases in the course JSON format (or the equivalent Excel workbooks) described in [`docs/EE471_Case_Data_Format.pdf`](docs/EE471_Case_Data_Format.pdf). In the interface you can add, edit, delete and switch off network components, choose a solution method and its parameters, run the analysis and view the results.
 
-Develop a load flow tool that:
+## Quick start
 
-- reads power system cases in the JSON format described in [`docs/EE471_Case_Data_Format.pdf`](docs/EE471_Case_Data_Format.pdf),
-- lets the user load a case, **add new network components** and **edit existing components** in the loaded system,
-- lets the user **select a solution method**, **configure its parameters** (e.g. tolerance, maximum iterations), run the analysis on the modified system and view the results.
+**Executable (Windows 11):** double-click `EE471LoadFlow.exe`. It needs no Python installation. The IEEE sample cases are built in (*File → Sample cases*).
 
-A graphical drawing of the network is **not** required.
+**From source:**
 
-### Required outputs
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe main.py                         # GUI
+.\.venv\Scripts\python.exe main.py cases\json\ieee14.json  # GUI with a case
+.\.venv\Scripts\python.exe main.py --cli cases\json\ieee118.json --method nr   # console only
+```
 
-Each analysis must report:
+## Features
 
-| Quantity | Unit |
+| | |
 |---|---|
-| Voltage magnitude at each bus | per unit |
-| Voltage angle at each bus | degrees |
-| Total active power losses | MW |
-| Total reactive power losses | MVAR |
+| Input | Course JSON format and the equivalent Excel workbook (`.json`, `.xlsx`) |
+| Editing | One editable table per element type (Node, ExternalGrid, Generator, Load, Shunt, Line, Transformer, Network). Add / duplicate / delete rows, choose bus references from a list, switch elements in and out of service. The bus type (slack / pv / pq) follows the connected elements automatically. |
+| Methods | Newton–Raphson (polar), Fast Decoupled (XB), DC load flow |
+| Parameters | Tolerance (max. power mismatch, pu), max. iterations, start (flat / DC angles / previous solution), generator Q-limit enforcement (PV→PQ switching) |
+| Results | Bus voltage magnitude (pu) and angle (deg), **total active (MW) and reactive (MVAR) losses**, line/transformer flows, losses, currents and loading, generator and slack powers, load and shunt powers, convergence plot. Voltage, loading and Q-limit violations are highlighted. |
+| Validation | Automatic comparison with the reference `Result_*` tables stored in the case file |
+| Studies | Load/generation scaling, N-1 branch contingency ranking, maximum loadability (load factor λ until the load flow stops converging) |
+| Output | Save the modified case (JSON/Excel); export all results with a summary sheet (Excel) or as a case file with `Result_*` tables (JSON) |
 
-## Repository layout
+## Validation
+
+`python -m pytest` runs the test suite in `tests/`. Newton–Raphson and Fast Decoupled reproduce the reference results of all five IEEE cases (14, 30, 57, 118, 300). The largest voltage difference is below 1e-8 pu, and every power differs by less than 1e-3 MW/MVAR.
+
+| Case | P loss (MW) | Q loss (MVAR) | NR iterations |
+|---|---:|---:|---:|
+| IEEE 14  | 13.3933  | 30.1224   | 4 |
+| IEEE 30  | 17.5569  | 32.9833   | 4 |
+| IEEE 57  | 30.2902  | 14.5499   | 5 |
+| IEEE 118 | 133.1697 | −228.0318 | 4 |
+| IEEE 300 | 424.8866 | 577.6828  | 5 |
+
+## Models (summary)
+
+All models follow the data format document. Everything is in per unit on `base_mva` and on each bus's `base_kv`.
+
+* **Line:** π-equivalent, Z = (r + jx)·length, Y = (g + j2πfc)·length split equally between the two ends.
+* **Transformer:** an ideal t:1 transformer on the HV side, followed by the T-equivalent (z_k/2 – Y_m – z_k/2). The T-equivalent is converted to a π-circuit with a star–delta transformation. t includes the tap position, the mismatch between rated and base voltages, and the phase shift.
+* **Shunt:** constant admittance Y = conj(sections·(p + jq)) / (V_nom/V_base)².
+* **Branch admittances:** Yff = (y_s + y_sh)/|t|², Yft = −y_s/t*, Ytf = −y_s/t, Ytt = y_s + y_sh.
+* **Out-of-service elements** are ignored. Buses that are not connected to the slack bus are left out of the solution and reported.
+* **Total losses** are the sum of the line and transformer losses (data format, "Total losses").
+
+## Project layout
 
 ```
-.
-├── README.md            This file
-├── docs/
-│   ├── EE471_2026_Fall_Project_Definition.pdf   Official project definition
-│   └── EE471_Case_Data_Format.pdf               Case data format (all tables, fields and element models)
-└── cases/
-    ├── json/            Case files in JSON format (input of your tool)
-    │   ├── ieee14.json
-    │   ├── ieee30.json
-    │   ├── ieee57.json
-    │   ├── ieee118.json
-    │   └── ieee300.json
-    └── excel/           The same cases as Excel workbooks (one sheet per table)
-        ├── ieee14.xlsx
-        ├── ieee30.xlsx
-        ├── ieee57.xlsx
-        ├── ieee118.xlsx
-        └── ieee300.xlsx
+main.py               entry point (GUI or --cli)
+loadflow/             calculation engine (no GUI code)
+  case_io.py          read/write JSON & Excel, table schema, validation
+  network.py          per-unit element models, Ybus
+  solvers.py          Newton-Raphson, Fast Decoupled, DC
+  results.py          flows, losses, Result_* tables, summary, reference comparison
+  analysis.py         run_load_flow(): options, starting point, Q-limit loop
+  studies.py          scaling, N-1 contingency, maximum loadability
+gui/                  PySide6 user interface
+tests/                pytest validation against the reference results
+cases/, docs/         course cases and documents
+build_exe.ps1         builds EE471LoadFlow.exe with PyInstaller
+EE471LoadFlow.exe     standalone Windows 11 executable
 ```
 
-The JSON and Excel files contain the same data. The JSON files are the input your tool must read; the Excel workbooks are provided for convenient inspection (each JSON table is a sheet with the same name and the same columns).
+## Building the executable
 
-### Provided cases
+```powershell
+powershell -ExecutionPolicy Bypass -File build_exe.ps1
+```
 
-| Case | Buses | Generators | Loads | Shunts | Lines | Transformers |
-|---|---:|---:|---:|---:|---:|---:|
-| IEEE 14  | 14  | 4  | 11  | 1  | 15  | 5   |
-| IEEE 30  | 30  | 5  | 21  | 2  | 34  | 7   |
-| IEEE 57  | 57  | 6  | 42  | 3  | 63  | 17  |
-| IEEE 118 | 118 | 53 | 99  | 14 | 173 | 13  |
-| IEEE 300 | 300 | 68 | 201 | 29 | 283 | 128 |
+This creates `dist\EE471LoadFlow.exe` and copies it to the repository root.
 
-Generators above exclude the external grid (slack); every case has exactly one external grid.
+## AI usage
 
-Each case file also contains reference load flow results (`Result_*` tables). Use them to verify your implementation; your tool must compute these values itself.
+This project was developed with the help of a generative AI tool, **Claude (Anthropic)**, used through the Claude Code desktop application. In line with the EE471 Generative AI Course Policy:
 
-## Milestones
-
-| Milestone | Dates | Notes |
-|---|---|---|
-| First review | 23.11.2026 – 04.12.2026 | Initial Newton–Raphson implementation and a functional user interface. Not graded, but approval is required to continue. Additional requirements may be introduced after the review. |
-| Final evaluation | 26.12.2026 – 27.12.2026 | Random groups analyze an assigned case with their own tools and present their technical findings. |
-
-## Submission
-
-- Keep your source code in a **GitHub repository** and share it with the teaching assistant.
-- The final source code must be available in the shared repository.
-- Include a standalone, runnable **Windows 11 compatible executable (`.exe`)** of the project in the repository.
-
-## Generative AI policy
-
-All students must read and accept the Generative AI Course Policy on ODTUClass ("EE471 2026 Fall GenAI Course Policy.pdf"); the project will not be graded otherwise. In short:
-
-- You are fully responsible for the correctness and integrity of everything you submit; verify any AI-generated equations, algorithms and results.
-- AI may support learning, debugging, documentation and language improvement, but must not produce complete solutions or programming work with minimal personal contribution.
-- Include a brief **AI Usage Statement** (tool, purpose, extent of contribution) whenever GenAI is used.
-- You must understand every line of your code and be able to modify and explain it during demonstrations.
-
-Refer to the official [project definition](docs/EE471_2026_Fall_Project_Definition.pdf) and the course policy for the complete rules.
+* **Purpose:** planning the work from the project definition, writing the source code of the solver, the user interface and the tests, building the executable, and drafting this README.
+* **Extent:** most of the code was generated with the AI tool. The student directed the work and checked it, in particular:
+  * tested the program on the course cases and checked the results against the reference results of all five IEEE cases (`python -m pytest`);
+  * tested the Excel input, found that Excel files could not be selected in *File → Open case* (in the executable), and had it fixed;
+  * examined the case data: whether PV bus voltages stay at their set points, and why the number of loads and generators differs from the number of buses (buses with both, or with neither);
+  * reviewed the user interface and had the hard-to-read `bus_type` column fixed for the dark Windows theme;
+  * checked the implementation against the project definition, and decided to remove the Gauss–Seidel method and keep Newton–Raphson, Fast Decoupled and DC load flow;
+  * studied the methods and models used (polar Newton–Raphson, islands, N-1 contingency, maximum loadability) to be able to explain them.
+* **Responsibility:** the student is responsible for the submitted work and is able to explain and modify it.
