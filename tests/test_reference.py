@@ -444,6 +444,22 @@ def test_timing_analysis():
     assert "zero reactance" in rows[2]["note"]
 
 
+def test_phase_shift_between_voltage_levels():
+    """A 30 degree vector group turns the angles behind the transformers and changes nothing else."""
+    plain, turned = _ieee(14), _ieee(14)
+    for t in turned.tables["Transformer"][:3]:  # 4-7, 4-9 and 5-6 join the two voltage levels
+        t["shift_degree"] = 30.0
+    behind = {f"Bus {k}" for k in range(6, 15)}
+    for opt in (SolverOptions(), SolverOptions(init="dc"), SolverOptions("fdlf", max_iter=100), SolverOptions("dc")):
+        want, got = run_load_flow(plain, opt), run_load_flow(turned, opt)
+        assert got.converged and got.iterations == want.iterations
+        for a, b in zip(want.tables["Result_Node"], got.tables["Result_Node"]):
+            assert b["vm_pu"] == pytest.approx(a["vm_pu"], abs=1e-7)
+            assert b["va_degree"] == pytest.approx(a["va_degree"] - (30 if a["node"] in behind else 0), abs=1e-5)
+        for a, b in zip(want.tables["Result_Transformer"], got.tables["Result_Transformer"]):
+            assert b["p_hv_mw"] == pytest.approx(a["p_hv_mw"], abs=1e-4)
+
+
 def test_copy_is_independent():
     case = load_case(ROOT / "cases" / "json" / "ieee14.json")
     c = case.copy()

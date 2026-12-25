@@ -166,7 +166,8 @@ def run_load_flow(case: Case, options: SolverOptions | None = None, previous: "L
         if v < 0.7:
             warnings.append(
                 f"WARNING: the voltage at {bus} is only {v:.3f} pu. The solution converged, but it is not a normal "
-                "operating point (heavy overload, or the low-voltage solution of the equations)"
+                "operating point (heavy overload, or the low-voltage solution of the equations). Check it with another "
+                "start (DC load flow angles) or with the fast decoupled method"
             )
     else:
         # the last iterate is not a solution, so no result is computed from it

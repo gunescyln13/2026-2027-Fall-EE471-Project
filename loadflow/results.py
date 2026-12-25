@@ -36,7 +36,9 @@ def compute_results(case: Case, net: Network, V: np.ndarray, dc: bool = False) -
         Va = np.angle(V)
         flows_f = np.zeros(len(net.branches), dtype=complex)
         for k, br in enumerate(net.branches):
-            p = (Va[br.f] - Va[br.t]) / (1 / br.ys).imag
+            d = Va[br.f] - Va[br.t] - br.shift
+            d = math.remainder(d, 2 * math.pi)  # the angles are stored between -180 and 180 degrees
+            p = d / (1 / br.ys).imag
             flows_f[k] = p
             S_calc[br.f] += p
             S_calc[br.t] -= p

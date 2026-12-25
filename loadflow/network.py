@@ -46,6 +46,11 @@ class Branch:
     ysh_t: complex  # shunt admittance at the to end
     tap: complex = 1.0 + 0.0j  # complex ratio t of the ideal transformer
 
+    @property
+    def shift(self) -> float:
+        """Phase shift (rad): without current, the angle at t is the angle at f minus this."""
+        return cmath.phase(self.tap)
+
 
 @dataclass
 class Network:

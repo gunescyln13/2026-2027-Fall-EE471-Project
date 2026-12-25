@@ -44,12 +44,39 @@ class SolverError(Exception):
 
 def initial_voltage(net: Network) -> np.ndarray:
     """Flat start: |V| = 1 pu at PQ buses, set point at slack/PV buses,
-    all angles equal to the angle of the slack bus that feeds the bus."""
+    every angle equal to the angle of the slack bus that feeds the bus, plus the
+    phase shifts of the transformers on the way (see flat_angles)."""
     Vm = np.ones(net.n)
-    Va = net.va_ref
+    Va = flat_angles(net)
     fixed = np.r_[net.slack, net.pv].astype(int)
     Vm[fixed] = net.v_set[fixed]
     return Vm * np.exp(1j * Va)
+
+
+def flat_angles(net: Network) -> np.ndarray:
+    """Bus angles (rad) of the network without any current.
+
+    A transformer with a phase shift (for example 30 degrees, Yd) turns all
+    angles behind it.  Starting there from the slack angle would be 30 degrees
+    away from the solution, too far for Newton-Raphson.  So the shifts are
+    added up along the branches, going outwards from the slack buses.
+    """
+    Va = np.array(net.va_ref, dtype=float)
+    if not any(br.shift for br in net.branches):
+        return Va
+    neighbours: list[list[tuple[int, float]]] = [[] for _ in range(net.n)]
+    for br in net.branches:
+        neighbours[br.f].append((br.t, -br.shift))
+        neighbours[br.t].append((br.f, br.shift))
+    todo = [int(k) for k in net.slack]
+    seen = set(todo)
+    for i in todo:  # the list grows while it is read: breadth first
+        for k, turn in neighbours[i]:
+            if k not in seen:
+                seen.add(k)
+                Va[k] = Va[i] + turn
+                todo.append(k)
+    return Va
 
 
 def power_injection(Ybus: np.ndarray, V: np.ndarray) -> np.ndarray:
@@ -277,11 +304,13 @@ def fast_decoupled(net: Network, V0: np.ndarray, pv, pq, q_spec, tol: float, max
 def dc_load_flow(net: Network) -> SolveResult:
     """Linear DC approximation: |V| = 1, r = 0, small angles.
 
-    P = B * theta  with  B built from 1/x of every branch (taps ignored).
+    P = B * theta  with  B built from 1/x of every branch (tap ratios ignored).
+    A phase shift phi gives  P_ft = (theta_f - theta_t - phi) / x.
     """
     t0 = time.perf_counter()
     n = net.n
     Bdc = np.zeros((n, n))
+    P = net.p_spec.copy()
     for br in net.branches:
         x = (1 / br.ys).imag
         if x == 0:
@@ -291,10 +320,12 @@ def dc_load_flow(net: Network) -> SolveResult:
         Bdc[br.t, br.t] += b
         Bdc[br.f, br.t] -= b
         Bdc[br.t, br.f] -= b
+        P[br.f] += b * br.shift
+        P[br.t] -= b * br.shift
     nonslack = np.setdiff1d(np.arange(n), net.slack)
     Va = net.va_ref.copy()
     if len(nonslack):
-        rhs = net.p_spec[nonslack] - Bdc[np.ix_(nonslack, net.slack)] @ Va[net.slack]
+        rhs = P[nonslack] - Bdc[np.ix_(nonslack, net.slack)] @ Va[net.slack]
         try:
             Va[nonslack] = np.linalg.solve(Bdc[np.ix_(nonslack, nonslack)], rhs)
         except np.linalg.LinAlgError:

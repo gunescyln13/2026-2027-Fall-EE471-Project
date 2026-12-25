@@ -49,7 +49,7 @@ python -m venv .venv
 All models follow the data format document. Everything is in per unit on `base_mva` and on each bus's `base_kv`.
 
 * **Line:** π-equivalent, Z = (r + jx)·length, Y = (g + j2πfc)·length split equally between the two ends.
-* **Transformer:** an ideal t:1 transformer on the HV side, followed by the T-equivalent (z_k/2 – Y_m – z_k/2). The T-equivalent is converted to a π-circuit with a star–delta transformation. t includes the tap position, the mismatch between rated and base voltages, and the phase shift.
+* **Transformer:** an ideal t:1 transformer on the HV side, followed by the T-equivalent (z_k/2 – Y_m – z_k/2). The T-equivalent is converted to a π-circuit with a star–delta transformation. t includes the tap position, the mismatch between rated and base voltages, and the phase shift. The starting angles include the phase shifts, otherwise Newton–Raphson would start too far from the solution.
 * **Shunt:** constant admittance Y = conj(sections·(p + jq)) / (V_nom/V_base)².
 * **Branch admittances:** Yff = (y_s + y_sh)/|t|², Yft = −y_s/t*, Ytf = −y_s/t, Ytt = y_s + y_sh.
 * **In service / out of service**: every element (bus, line, transformer, generator, load, shunt, external grid) has an `in_service` box. Switching off a bus switches out everything connected to it. A pv bus whose generators are all off is solved as pq, and a slack bus whose sources are all off cannot be the slack. The program warns when a change leaves a bus without supply. For generators, loads, shunts and external grids this column is an addition to the course format (missing = in service).
