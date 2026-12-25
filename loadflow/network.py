@@ -54,13 +54,13 @@ class Network:
     bus_names: list[str]  # connected, in-service buses (internal order)
     base_kv: np.ndarray
     bus_type: list[str]
-    slack: int
+    slack: np.ndarray  # one or more slack buses
     pv: np.ndarray
     pq: np.ndarray
     v_set: np.ndarray  # voltage magnitude set point (slack and PV buses)
-    va_slack: float  # slack angle in radians
+    va_ref: np.ndarray  # radians: own angle at a slack bus, elsewhere the angle of the slack that feeds it
     p_gen: np.ndarray  # scheduled generation (pu), excluding the slack's own P
-    q_gen: np.ndarray  # scheduled reactive generation (pu) - 0 except for Q-limited buses
+    q_gen: np.ndarray  # scheduled reactive generation at pq buses (pu)
     p_load: np.ndarray  # pu
     q_load: np.ndarray  # pu
     y_shunt: np.ndarray  # shunt admittance to ground at each bus (pu)
@@ -175,6 +175,57 @@ def _in_service(row: dict) -> bool:
     return bool(row.get("in_service", True))
 
 
+def connected_buses(case: Case) -> tuple[dict[str, str], list[str]]:
+    """Follow the in-service branches from every in-service slack bus.
+
+    Returns {bus: slack bus that feeds it} and the slack buses that turned out
+    to be in the same connected network as an earlier one.
+    """
+    adj: dict[str, list[str]] = {r["name"]: [] for r in case.active("Node")}
+    for table, a, b in (("Line", "from_node", "to_node"), ("Transformer", "hv_node", "lv_node")):
+        for r in case.active(table):
+            if r[a] in adj and r[b] in adj:
+                adj[r[a]].append(r[b])
+                adj[r[b]].append(r[a])
+    reached: dict[str, str] = {}
+    parallel = []
+    for sl, bt in case.solved_types().items():
+        if bt != SLACK or sl not in adj:
+            continue
+        if sl in reached:
+            parallel.append(sl)
+            continue
+        reached[sl] = sl
+        queue = deque([sl])
+        while queue:
+            for nb in adj[queue.popleft()]:
+                if nb not in reached:
+                    reached[nb] = sl
+                    queue.append(nb)
+    return reached, parallel
+
+
+def supply_warnings(case: Case, reached: dict[str, str], parallel: list[str]) -> list[str]:
+    """Messages about parallel slack buses and buses without supply."""
+    out = [
+        f"WARNING: slack buses '{reached[sl]}' and '{sl}' are in the same connected network. Both hold their "
+        "voltage and angle, so the power each one supplies depends on their set points"
+        for sl in parallel
+    ]
+    lost = [r["name"] for r in case.active("Node") if r["name"] not in reached]
+    if lost and reached:
+        out.append(
+            "WARNING: buses not connected to a slack bus are left out of the analysis (choose a slack bus in "
+            "that part to solve it too): " + ", ".join(lost)
+        )
+    return out
+
+
+def check_case(case: Case) -> list[str]:
+    """All messages the user should see before a run: data and connectivity."""
+    return validate_case(case) + supply_warnings(case, *connected_buses(case))
+
+
 def build_network(case: Case) -> Network:
     """Convert a case into the per-unit network model used by the solvers."""
     problems = validate_case(case)
@@ -187,90 +238,78 @@ def build_network(case: Case) -> Network:
     base_mva, f_hz = case.base_mva, case.f_hz
     kv_of = {r["name"]: float(r["base_kv"]) for r in T["Node"]}
     live_nodes = [r["name"] for r in T["Node"] if _in_service(r)]
-    live = set(live_nodes)
 
-    eg = T["ExternalGrid"][0]
-    slack_name = eg["node"]
-    if slack_name not in live:
-        raise CaseError(f"the slack bus '{slack_name}' is out of service")
-
-    # in-service branches whose both ends are in service
-    lines = [(i, r) for i, r in enumerate(T["Line"]) if _in_service(r) and r["from_node"] in live and r["to_node"] in live]
-    trafos = [
-        (i, r) for i, r in enumerate(T["Transformer"]) if _in_service(r) and r["hv_node"] in live and r["lv_node"] in live
-    ]
-
-    # --- connectivity: keep only buses reachable from the slack bus --------
-    adj: dict[str, list[str]] = {n: [] for n in live_nodes}
-    for _, r in lines:
-        adj[r["from_node"]].append(r["to_node"])
-        adj[r["to_node"]].append(r["from_node"])
-    for _, r in trafos:
-        adj[r["hv_node"]].append(r["lv_node"])
-        adj[r["lv_node"]].append(r["hv_node"])
-    reached = {slack_name}
-    queue = deque([slack_name])
-    while queue:
-        for nb in adj[queue.popleft()]:
-            if nb not in reached:
-                reached.add(nb)
-                queue.append(nb)
+    # Keep only the buses that a slack bus feeds.  Separate islands are solved
+    # together, each with its own slack bus.  A line or transformer carries no
+    # current when it, or the bus at either end, is out of service.
+    reached, parallel = connected_buses(case)
+    warnings += supply_warnings(case, reached, parallel)
     bus_names = [n for n in live_nodes if n in reached]
     isolated = [r["name"] for r in T["Node"] if r["name"] not in reached]
-    if any(n in live for n in isolated):
-        warnings.append(
-            "WARNING: buses not connected to the slack bus are left out of the analysis: "
-            + ", ".join(n for n in isolated if n in live)
-        )
     idx = {n: i for i, n in enumerate(bus_names)}
     n = len(bus_names)
     base_kv = np.array([kv_of[b] for b in bus_names])
 
     # --- bus types and injections ------------------------------------------
-    bus_type = [PQ] * n
-    s = idx[slack_name]
-    bus_type[s] = SLACK
+    # The type is the one chosen in the Node table (see Case.solved_types for
+    # the exceptions).  The set points come from the in-service elements at the bus:
+    #   slack: V and angle of the ExternalGrid, else V of the Generator at 0 deg
+    #   pv:    V of the Generator, else V of the ExternalGrid
+    solved = case.solved_types()
+    bus_type = [solved[b] for b in bus_names]
     v_set = np.ones(n)
-    v_set[s] = eg["vm_pu"]
+    va_own = np.zeros(n)
     p_gen = np.zeros(n)
+    q_gen = np.zeros(n)
     q_min = np.zeros(n)
     q_max = np.zeros(n)
     has_gen = np.zeros(n, dtype=bool)
-    for g in T["Generator"]:
-        k = idx.get(g["node"])
-        if k is None:
-            continue
-        p_gen[k] += g["p_mw"] / base_mva
-        q_min[k] += g["min_q_mvar"] / base_mva
-        q_max[k] += g["max_q_mvar"] / base_mva
-        if k != s and not has_gen[k]:
-            bus_type[k] = PV
-            v_set[k] = g["vm_pu"]
-        has_gen[k] = True
+    has_grid = np.zeros(n, dtype=bool)
+    for table, seen in (("Generator", has_gen), ("ExternalGrid", has_grid)):
+        for g in case.active(table):
+            k = idx.get(g["node"])
+            if k is None:
+                continue
+            p_gen[k] += g["p_mw"] / base_mva
+            if bus_type[k] == PQ:
+                q_gen[k] += g["q_mvar"] / base_mva
+            q_min[k] += g["min_q_mvar"] / base_mva
+            q_max[k] += g["max_q_mvar"] / base_mva
+            grid_at_slack = table == "ExternalGrid" and bus_type[k] == SLACK
+            if not seen[k] and (table == "Generator" or grid_at_slack or not has_gen[k]):
+                v_set[k] = g["vm_pu"]
+            if not seen[k] and grid_at_slack:
+                va_own[k] = math.radians(g["va_degree"])
+            seen[k] = True
+    va_ref = np.array([va_own[k] if bus_type[k] == SLACK else va_own[idx[reached[b]]] for k, b in enumerate(bus_names)])
 
     p_load = np.zeros(n)
     q_load = np.zeros(n)
-    for ld in T["Load"]:
+    for ld in case.active("Load"):
         k = idx.get(ld["node"])
         if k is not None:
             p_load[k] += ld["p_mw"] / base_mva
             q_load[k] += ld["q_mvar"] / base_mva
 
     y_shunt = np.zeros(n, dtype=complex)
-    for sh in T["Shunt"]:
+    for sh in case.active("Shunt"):
         k = idx.get(sh["node"])
         if k is not None:
             y_shunt[k] += shunt_admittance(sh, base_kv[k], base_mva)
 
     # --- branches ---------------------------------------------------------
     branches: list[Branch] = []
-    for i, r in lines:
+    for i, r in enumerate(T["Line"]):
+        if not _in_service(r):
+            continue
         f, t = idx.get(r["from_node"]), idx.get(r["to_node"])
         if f is None or t is None:
             continue
         ys, ysh = line_model(r, base_kv[f], base_mva, f_hz)
         branches.append(Branch("line", i, f, t, ys, ysh / 2, ysh / 2))
-    for i, r in trafos:
+    for i, r in enumerate(T["Transformer"]):
+        if not _in_service(r):
+            continue
         f, t = idx.get(r["hv_node"]), idx.get(r["lv_node"])
         if f is None or t is None:
             continue
@@ -285,13 +324,13 @@ def build_network(case: Case) -> Network:
         bus_names=bus_names,
         base_kv=base_kv,
         bus_type=bus_type,
-        slack=s,
+        slack=np.array([i for i in range(n) if bus_type[i] == SLACK], dtype=int),
         pv=np.array([i for i in range(n) if bus_type[i] == PV], dtype=int),
         pq=np.array([i for i in range(n) if bus_type[i] == PQ], dtype=int),
         v_set=v_set,
-        va_slack=math.radians(eg["va_degree"]),
+        va_ref=va_ref,
         p_gen=p_gen,
-        q_gen=np.zeros(n),
+        q_gen=q_gen,
         p_load=p_load,
         q_load=q_load,
         y_shunt=y_shunt,

@@ -64,6 +64,9 @@ def compute_results(case: Case, net: Network, V: np.ndarray, dc: bool = False) -
         i = idx.get(name)
         return NAN if i is None else float(Va_deg[i])
 
+    def on(row):
+        return bool(row.get("in_service", True))
+
     # --- shunts -------------------------------------------------------------
     res_shunt = []
     s_shunt_bus = np.zeros(net.n, dtype=complex)
@@ -71,6 +74,9 @@ def compute_results(case: Case, net: Network, V: np.ndarray, dc: bool = False) -
         k = idx.get(sh["node"])
         if k is None:
             res_shunt.append({"shunt_id": sh["id"], "p_mw": NAN, "q_mvar": NAN, "vm_pu": NAN})
+            continue
+        if not on(sh):
+            res_shunt.append({"shunt_id": sh["id"], "p_mw": 0.0, "q_mvar": 0.0, "vm_pu": float(Vm[k])})
             continue
         v_nom_pu = sh["nom_u_kv"] / net.base_kv[k]
         s = sh["sections"] * complex(sh["p_mw"], sh["q_mvar"]) * (Vm[k] / v_nom_pu) ** 2
@@ -82,7 +88,7 @@ def compute_results(case: Case, net: Network, V: np.ndarray, dc: bool = False) -
     # --- loads ----------------------------------------------------------
     res_load = []
     for ld in T["Load"]:
-        if ld["node"] in idx:
+        if ld["node"] in idx and on(ld):
             res_load.append({"load_id": ld["id"], "p_mw": ld["p_mw"], "q_mvar": 0.0 if dc else ld["q_mvar"]})
         else:
             res_load.append({"load_id": ld["id"], "p_mw": 0.0, "q_mvar": 0.0})
@@ -90,30 +96,59 @@ def compute_results(case: Case, net: Network, V: np.ndarray, dc: bool = False) -
     # --- generators and external grid ---------------------------------------
     # Net generation needed at a bus = injection into the network + local load.
     gen_bus = S_calc + net.p_load + 1j * (0 if dc else 1) * net.q_load
-    gens_at: dict[int, list[int]] = {}
-    for gi, g in enumerate(T["Generator"]):
-        k = idx.get(g["node"])
-        if k is not None:
-            gens_at.setdefault(k, []).append(gi)
+    #   slack bus: the ExternalGrids take what the generators do not supply;
+    #              without an ExternalGrid the generators take everything
+    #   pv bus:    P is scheduled, Q is shared equally by all sources
+    #   pq bus:    P and Q are both scheduled
+    slack = set(net.slack.tolist())
+    q_on = 0.0 if dc else 1.0  # DC load flow has no reactive power
+
+    def at_bus(table):
+        out: dict[int, list[dict]] = {}
+        for g in T[table]:
+            if g["node"] in idx and on(g):
+                out.setdefault(idx[g["node"]], []).append(g)
+        return out
+
+    gens_at, grids_at = at_bus("Generator"), at_bus("ExternalGrid")
+
+    def supply(table, g, k) -> tuple[float, float]:
+        """P (MW) and Q (MVAR) supplied by one generator / external grid."""
+        gens, grids = gens_at.get(k, []), grids_at.get(k, [])
+        p_bus, q_bus = gen_bus[k].real * Sb, gen_bus[k].imag * Sb
+        if k in slack:
+            if table == "ExternalGrid":
+                return (p_bus - sum(x["p_mw"] for x in gens)) / len(grids), q_bus / len(grids)
+            if grids:
+                return g["p_mw"], 0.0
+            return p_bus / len(gens), q_bus / len(gens)
+        if net.bus_type[k] == "pv":
+            return g["p_mw"], q_bus / (len(gens) + len(grids))
+        return g["p_mw"], g["q_mvar"] * q_on
 
     res_gen = []
     for gi, g in enumerate(T["Generator"]):
         k = idx.get(g["node"])
-        if k is None:
-            res_gen.append({"gen_id": g["id"], "p_mw": 0.0, "q_mvar": 0.0, "va_degree": NAN, "vm_pu": NAN})
+        if k is None or not on(g):
+            res_gen.append(
+                {"gen_id": g["id"], "p_mw": 0.0, "q_mvar": 0.0, "va_degree": va(g["node"]), "vm_pu": vm(g["node"])}
+            )
             continue
-        if k == net.slack:
-            q = 0.0  # reactive power of the slack bus is given to the external grid
-        else:
-            q = gen_bus[k].imag * Sb / len(gens_at[k])  # shared equally by the generators at the bus
-        res_gen.append(
-            {"gen_id": g["id"], "p_mw": g["p_mw"], "q_mvar": q, "va_degree": float(Va_deg[k]), "vm_pu": float(Vm[k])}
-        )
+        p, q = supply("Generator", g, k)
+        res_gen.append({"gen_id": g["id"], "p_mw": p, "q_mvar": q, "va_degree": float(Va_deg[k]), "vm_pu": float(Vm[k])})
 
-    eg = T["ExternalGrid"][0]
-    s = net.slack
-    p_other_gens = sum(T["Generator"][gi]["p_mw"] for gi in gens_at.get(s, []))
-    res_eg = [{"ext_grid_id": eg["id"], "p_mw": gen_bus[s].real * Sb - p_other_gens, "q_mvar": gen_bus[s].imag * Sb}]
+    res_eg = []
+    for eg in T["ExternalGrid"]:
+        k = idx.get(eg["node"])
+        p, q = (0.0, 0.0) if k is None or not on(eg) else supply("ExternalGrid", eg, k)
+        res_eg.append({"ext_grid_id": eg["id"], "p_mw": p, "q_mvar": q})
+
+    # total supply at every slack bus (not a table of the course format)
+    res_slack = [
+        {"node": net.bus_names[k], "p_mw": gen_bus[k].real * Sb, "q_mvar": gen_bus[k].imag * Sb,
+         "has_source": k in gens_at or k in grids_at}
+        for k in net.slack
+    ]  # fmt: skip
 
     # --- buses ----------------------------------------------------------
     # Net power consumed at the bus by its elements (load + shunt - generation)
@@ -199,6 +234,7 @@ def compute_results(case: Case, net: Network, V: np.ndarray, dc: bool = False) -
         "Result_Generator": res_gen,
         "Result_Load": res_load,
         "Result_Shunt": res_shunt,
+        "Slack": res_slack,
     }
 
 
@@ -233,6 +269,9 @@ def summarize(case: Case, tables: dict[str, list[dict]]) -> dict:
     q_loss = sum(r["ql_mvar"] for r in lines) + sum(r["ql_mvar"] for r in trafos)
     gen_p = sum(r["p_mw"] for r in tables["Result_ExternalGrid"]) + sum(r["p_mw"] for r in tables["Result_Generator"])
     gen_q = sum(r["q_mvar"] for r in tables["Result_ExternalGrid"]) + sum(r["q_mvar"] for r in tables["Result_Generator"])
+    # a slack bus without any source still supplies power
+    gen_p += sum(r["p_mw"] for r in tables["Slack"] if not r["has_source"])
+    gen_q += sum(r["q_mvar"] for r in tables["Slack"] if not r["has_source"])
     load_p = sum(r["p_mw"] for r in tables["Result_Load"])
     load_q = sum(r["q_mvar"] for r in tables["Result_Load"])
     sh_p = sum(r["p_mw"] for r in tables["Result_Shunt"] if not math.isnan(r["p_mw"]))
@@ -258,12 +297,22 @@ def summarize(case: Case, tables: dict[str, list[dict]]) -> dict:
         if r["loading_percent"] > 100:
             overload.append(("Transformer", tr["name"], r["loading_percent"]))
 
+    # Q limits: only elements that supply power (in service, at a solved bus)
+    solved = {r["node"] for r in tables["Result_Node"] if not math.isnan(r["vm_pu"])}
+
+    def supplies(g):
+        return g.get("in_service", True) and g["node"] in solved
+
     q_viol = []
     for g, r in zip(T["Generator"], tables["Result_Generator"]):
+        if not supplies(g):
+            continue
         q = r["q_mvar"]
         if q > g["max_q_mvar"] + 1e-6 or q < g["min_q_mvar"] - 1e-6:
             q_viol.append(("Generator", g["name"], q, g["min_q_mvar"], g["max_q_mvar"]))
     for g, r in zip(T["ExternalGrid"], tables["Result_ExternalGrid"]):
+        if not supplies(g):
+            continue
         q = r["q_mvar"]
         if q > g["max_q_mvar"] + 1e-6 or q < g["min_q_mvar"] - 1e-6:
             q_viol.append(("ExternalGrid", g["name"], q, g["min_q_mvar"], g["max_q_mvar"]))

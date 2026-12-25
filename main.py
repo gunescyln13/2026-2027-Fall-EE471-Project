@@ -15,8 +15,13 @@ import sys
 def run_cli(args) -> int:
     from loadflow import SolverOptions, load_case, run_load_flow
     from loadflow.analysis import METHODS
+    from loadflow.case_io import CaseError
 
-    case = load_case(args.case)
+    try:
+        case = load_case(args.case)
+    except CaseError as exc:
+        print(exc)
+        return 2
     opt = SolverOptions(
         method=args.method,
         tolerance=args.tol,
@@ -24,9 +29,18 @@ def run_cli(args) -> int:
         init=args.init,
         enforce_q_limits=args.qlim,
     )
-    res = run_load_flow(case, opt)
+    try:
+        res = run_load_flow(case, opt)
+    except CaseError as exc:  # wrong data: the messages say what to fix
+        print(exc)
+        return 2
     print(f"Case: {case.name}   Method: {METHODS[res.method]}")
     print(f"{'Converged' if res.converged else 'NOT converged'}: {res.message} ({res.time_s * 1000:.1f} ms)")
+    if not res.converged:  # the last iterate is not a solution
+        print("No results.")
+        for line in res.warnings + res.hints:
+            print(line)
+        return 1
     print()
     print(f"{'Bus':>10} {'V (pu)':>10} {'angle (deg)':>12}")
     for r in res.tables["Result_Node"]:
@@ -37,16 +51,17 @@ def run_cli(args) -> int:
     print(f"Total reactive power loss: {s['q_loss_mvar']:.6f} MVAR")
     for w in res.warnings:
         print(w)
-    return 0 if res.converged else 1
+    return 0
 
 
 def run_gui(path: str | None) -> int:
     from PySide6.QtWidgets import QApplication
 
     from gui.main_window import MainWindow
+    from gui.style import apply_style
 
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    apply_style()
     win = MainWindow()
     win.show()
     if path:

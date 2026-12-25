@@ -6,10 +6,14 @@ These are meant for quickly analysing an unknown case (final evaluation).
 from __future__ import annotations
 
 import math
+import statistics
+import time
+from dataclasses import replace
 from typing import Callable
 
-from .case_io import Case
-from .analysis import SolverOptions, run_load_flow
+from .case_io import Case, CaseError
+from .analysis import METHODS, SolverOptions, run_load_flow
+from .network import build_network
 
 
 def scaled_case(case: Case, load_factor: float = 1.0, gen_factor: float = 1.0) -> Case:
@@ -18,10 +22,63 @@ def scaled_case(case: Case, load_factor: float = 1.0, gen_factor: float = 1.0) -
     for ld in c.tables["Load"]:
         ld["p_mw"] *= load_factor
         ld["q_mvar"] *= load_factor
-    for g in c.tables["Generator"]:
+    for g in c.tables["Generator"] + c.tables["ExternalGrid"]:
         g["p_mw"] *= gen_factor
     c.modified = True
     return c
+
+
+TIMED = [  # name, method, only non-zero Jacobian elements
+    (METHODS["nr"], "nr", True),
+    ("Newton-Raphson, full Jacobian", "nr", False),
+    (METHODS["fdlf"], "fdlf", True),
+    (METHODS["dc"], "dc", True),
+]
+
+
+def timing_analysis(
+    case: Case,
+    options: SolverOptions,
+    progress: Callable[[int, int], bool] | None = None,
+    max_runs: int = 15,
+    max_seconds: float = 1.5,
+) -> list[dict]:
+    """Compare the calculation time of the methods on the same case.
+
+    Every method is run several times (until `max_runs` or `max_seconds`) and
+    the medians are returned, because a single run is disturbed by the other
+    programs on the computer.  The first run is a warm-up and is not counted.
+    """
+    out = []
+    for k, (name, method, sparse) in enumerate(TIMED):
+        # the settings of the user, but another method keeps its own iteration limit
+        limit = options.max_iter if method == options.method else SolverOptions.default_max_iter(method)
+        init = "flat" if options.init == "previous" else options.init
+        opt = replace(options, method=method, sparse=sparse, max_iter=limit, init=init)
+        rec = {"method": name, "converged": False, "iterations": 0, "total_ms": math.nan, "model_ms": math.nan,
+               "solver_ms": math.nan, "jacobian_ms": math.nan, "linear_solve_ms": math.nan, "results_ms": math.nan,
+               "runs": 0, "note": ""}  # fmt: skip
+        try:
+            run_load_flow(case, opt)
+            runs, end = [], time.perf_counter() + max_seconds
+            while not runs or (len(runs) < max_runs and time.perf_counter() < end):
+                r = run_load_flow(case, opt)
+                runs.append(r.times_ms)
+        except CaseError as exc:  # the method cannot be used for this case
+            rec["note"] = str(exc).splitlines()[0]
+        else:
+            t = {key: statistics.median(x[key] for x in runs) for key in runs[0]}
+            rec.update(converged=r.converged, iterations=r.iterations, runs=len(runs), model_ms=t["model"],
+                       solver_ms=t["solver"], results_ms=t["results"])  # fmt: skip
+            rec["total_ms"] = statistics.median(x["model"] + x["solver"] + x["results"] for x in runs)
+            if method == "nr":
+                rec["jacobian_ms"], rec["linear_solve_ms"] = t["jacobian"], t["linear"]
+            if not r.converged:
+                rec["note"] = r.message
+        out.append(rec)
+        if progress and progress(k + 1, len(TIMED)) is False:
+            break
+    return out
 
 
 def contingency_n1(
@@ -33,16 +90,22 @@ def contingency_n1(
 
     `progress(done, total)` is called after each run; if it returns False the
     study stops (used by the Cancel button in the GUI).
-    Returns one dict per contingency, sorted with the worst cases first.
+    Returns one dict per contingency, sorted with the worst cases first:
+    1. the load flow does not converge,
+    2. buses are cut off from every slack bus (most lost load first),
+    3. the others, by number of violations and then by lowest voltage.
     """
-    items = [("Line", i) for i, r in enumerate(case.tables["Line"]) if r.get("in_service", True)]
-    items += [("Transformer", i) for i, r in enumerate(case.tables["Transformer"]) if r.get("in_service", True)]
+    # buses already cut off before any outage are not the outage's fault
+    base = build_network(case)
+    already_isolated = set(base.isolated)
+    # only branches that are part of the solution: the others are already out
+    items = [("Line" if b.kind == "line" else "Transformer", b.row) for b in base.branches]
     out = []
     for k, (table, i) in enumerate(items):
         c = case.copy()
         row = c.tables[table][i]
         row["in_service"] = False
-        rec = {"element": table, "name": row["name"], "converged": False, "iterations": 0, "isolated_buses": 0,
+        rec = {"element": table, "name": row["name"], "converged": False, "iterations": 0, "isolated_buses": 0, "lost_load_mw": 0.0,
                "vm_min_pu": math.nan, "vm_min_bus": "", "vm_max_pu": math.nan, "vm_max_bus": "",
                "max_loading_percent": math.nan, "max_loading_element": "", "voltage_violations": 0,
                "overloads": 0, "p_loss_mw": math.nan, "q_loss_mvar": math.nan, "note": ""}  # fmt: skip
@@ -51,7 +114,9 @@ def contingency_n1(
             s = r.summary
             rec["converged"] = r.converged
             rec["iterations"] = r.iterations
-            rec["isolated_buses"] = len([n for n in r.network.isolated if _bus_in_service(case, n)])
+            cut_off = set(r.network.isolated) - already_isolated
+            rec["isolated_buses"] = len(cut_off)
+            rec["lost_load_mw"] = float(sum(ld["p_mw"] for ld in case.active("Load") if ld["node"] in cut_off))
             if r.converged:
                 rec["vm_min_pu"], rec["vm_min_bus"] = s["vm_min"]
                 rec["vm_max_pu"], rec["vm_max_bus"] = s["vm_max"]
@@ -71,15 +136,14 @@ def contingency_n1(
 
     def severity(r):
         if not r["converged"]:
-            return (0, 0, 0)
-        return (1, -(r["voltage_violations"] + r["overloads"]), r["vm_min_pu"])
+            return (0, 0, 0, 0)
+        violations = r["voltage_violations"] + r["overloads"]
+        if r["isolated_buses"]:
+            return (1, -r["lost_load_mw"], -violations, r["vm_min_pu"])
+        return (2, 0, -violations, r["vm_min_pu"])
 
     out.sort(key=severity)
     return out
-
-
-def _bus_in_service(case: Case, name: str) -> bool:
-    return any(r["name"] == name and r.get("in_service", True) for r in case.tables["Node"])
 
 
 def _worst_loading(case: Case, tables: dict) -> tuple[float, str]:
@@ -106,7 +170,7 @@ def max_loadability(
     All loads (and, if scale_generation, generator P) are multiplied by the
     factor; the slack takes the remaining imbalance.  The factor is first
     increased in steps of `step`, then refined by bisection to `tol`.
-    Returns {"factor", "vm_min_pu", "vm_min_bus", "curve": [(factor, vm_min)]}.
+    Returns {"factor", "load_mw", "vm_min_pu", "vm_min_bus", "curve": [(factor, vm_min)]}.
     """
     opt = SolverOptions(**{**options.__dict__, "init": "previous"})
     curve = []
@@ -138,7 +202,8 @@ def max_loadability(
         curve.append((f, r.summary["vm_min"][0]))
     if hi is None:
         return {"factor": lo, "vm_min_pu": best.summary["vm_min"][0], "vm_min_bus": best.summary["vm_min"][1],
-                "curve": curve, "note": f"converges up to the search limit {max_factor}"}  # fmt: skip
+                "curve": curve, "load_mw": best.summary["load_p_mw"],
+                "note": f"converges up to the search limit {max_factor}"}  # fmt: skip
     while hi - lo > tol:
         mid = (lo + hi) / 2
         r = solve(mid)
@@ -149,4 +214,4 @@ def max_loadability(
             hi = mid
     curve.sort()
     return {"factor": lo, "vm_min_pu": best.summary["vm_min"][0], "vm_min_bus": best.summary["vm_min"][1],
-            "curve": curve, "note": ""}  # fmt: skip
+            "curve": curve, "load_mw": best.summary["load_p_mw"], "note": ""}  # fmt: skip

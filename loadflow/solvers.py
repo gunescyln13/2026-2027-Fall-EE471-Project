@@ -8,7 +8,7 @@ Notation (per unit):
     S_i = V_i * conj(sum_k Y_ik V_k)       complex power injected into the network at bus i
     P_i + jQ_i = S_i
     mismatch  dP_i = P_spec_i - P_i ,  dQ_i = Q_spec_i - Q_i
-The slack bus has fixed Vm and Va; PV buses fixed P and Vm; PQ buses fixed P and Q.
+Slack buses have fixed Vm and Va; PV buses fixed P and Vm; PQ buses fixed P and Q.
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ class SolveResult:
     history: list[float] = field(default_factory=list)  # max |mismatch| (pu) per iteration
     message: str = ""
     time_s: float = 0.0
+    jacobian_s: float = 0.0  # part of time_s spent building the Jacobian
+    linear_s: float = 0.0  # part of time_s spent solving J * dx = F
 
 
 class SolverError(Exception):
@@ -42,9 +44,9 @@ class SolverError(Exception):
 
 def initial_voltage(net: Network) -> np.ndarray:
     """Flat start: |V| = 1 pu at PQ buses, set point at slack/PV buses,
-    all angles equal to the slack angle."""
+    all angles equal to the angle of the slack bus that feeds the bus."""
     Vm = np.ones(net.n)
-    Va = np.full(net.n, net.va_slack)
+    Va = net.va_ref
     fixed = np.r_[net.slack, net.pv].astype(int)
     Vm[fixed] = net.v_set[fixed]
     return Vm * np.exp(1j * Va)
@@ -78,7 +80,11 @@ def _check_divergence(V: np.ndarray, err: float) -> str | None:
 
 
 def jacobian(Ybus: np.ndarray, Vm: np.ndarray, Va: np.ndarray, pv: np.ndarray, pq: np.ndarray) -> np.ndarray:
-    """Polar-form Jacobian  [[dP/dVa, dP/dVm], [dQ/dVa, dQ/dVm]].
+    """Polar-form Jacobian  [[dP/dVa, dP/dVm], [dQ/dVa, dQ/dVm]], full matrices.
+
+    The textbook form: every element is computed, also the zeros.  The solver
+    uses SparseJacobian (same values, much faster); this one is kept as the
+    reference for the tests and for the timing analysis.
 
     With G + jB = Ybus and theta_ik = Va_i - Va_k:
         A_ik = Vm_i Vm_k (G_ik sin(theta_ik) - B_ik cos(theta_ik))
@@ -118,8 +124,61 @@ def jacobian(Ybus: np.ndarray, Vm: np.ndarray, Va: np.ndarray, pv: np.ndarray, p
     return np.block([[J11, J12], [J21, J22]])
 
 
-def newton_raphson(net: Network, V0: np.ndarray, pv, pq, q_spec, tol: float, max_iter: int) -> SolveResult:
+class SparseJacobian:
+    """The same Jacobian, computed only where Ybus is not zero.
+
+    Bus i is connected to a few buses only, so almost all of Ybus is zero (IEEE
+    300: 99 %) and so is the Jacobian.  For every non-zero Y_ik let
+        S_ik = V_i * conj(Y_ik * V_k)        (complex power),   S_i = sum_k S_ik
+    Then, with P = Re(S) and Q = Im(S):
+        dS_i/dVa_k = -j S_ik                 dS_i/dVm_k = S_ik / Vm_k         (k != i)
+        dS_i/dVa_i =  j (S_i - S_ii)         dS_i/dVm_i = (S_i + S_ii) / Vm_i
+    The positions of the non-zeros do not change between iterations, so they
+    are found once.
+    """
+
+    def __init__(self, Ybus: np.ndarray, pv: np.ndarray, pq: np.ndarray):
+        n = len(Ybus)
+        self.i, self.k = np.nonzero(Ybus)
+        self.y = Ybus[self.i, self.k]
+        self.diag = np.flatnonzero(self.i == self.k)
+        self.n = n
+        # row / column of every bus in the Jacobian; -1 = not an unknown
+        pvpq = np.r_[pv, pq].astype(int)
+        a, m = np.full(n, -1), np.full(n, -1)
+        a[pvpq] = np.arange(len(pvpq))  # dP rows and Va columns
+        m[pq] = len(pvpq) + np.arange(len(pq))  # dQ rows and Vm columns
+        self.size = len(pvpq) + len(pq)
+        self.blocks = []  # (non-zeros used, position in the flattened matrix)
+        for rows, cols in ((a, a), (a, m), (m, a), (m, m)):
+            r, c = rows[self.i], cols[self.k]
+            use = np.flatnonzero((r >= 0) & (c >= 0))
+            self.blocks.append((use, r[use] * self.size + c[use]))
+
+    def __call__(self, Vm: np.ndarray, Va: np.ndarray) -> np.ndarray:
+        V = Vm * np.exp(1j * Va)
+        S_ik = V[self.i] * np.conj(self.y * V[self.k])
+        S = np.bincount(self.i, S_ik.real, self.n) + 1j * np.bincount(self.i, S_ik.imag, self.n)
+        dVa, dVm = -1j * S_ik, S_ik / Vm[self.k]
+        d, bus = self.diag, self.i[self.diag]
+        dVa[d] += 1j * S[bus]
+        dVm[d] += S[bus] / Vm[bus]
+        J = np.zeros(self.size * self.size)
+        for (use, pos), values in zip(self.blocks, (dVa.real, dVm.real, dVa.imag, dVm.imag)):
+            J[pos] = values[use]
+        return J.reshape(self.size, self.size)
+
+
+def newton_raphson(
+    net: Network, V0: np.ndarray, pv, pq, q_spec, tol: float, max_iter: int, sparse: bool = True
+) -> SolveResult:
     t0 = time.perf_counter()
+    build = SparseJacobian(net.Ybus, pv, pq) if sparse else lambda vm, va: jacobian(net.Ybus, vm, va, pv, pq)
+    t_jac = t_lin = 0.0
+
+    def done(V, ok, it, message):
+        return SolveResult(V, ok, it, history, message, time.perf_counter() - t0, t_jac, t_lin)
+
     Vm, Va = np.abs(V0).astype(float), np.angle(V0).astype(float)
     pvpq = np.r_[pv, pq].astype(int)
     npvpq = len(pvpq)
@@ -132,19 +191,23 @@ def newton_raphson(net: Network, V0: np.ndarray, pv, pq, q_spec, tol: float, max
         history.append(err)
         bad = _check_divergence(V, err)
         if bad:
-            return SolveResult(V, False, it, history, bad, time.perf_counter() - t0)
+            return done(V, False, it, bad)
         if err < tol:
-            return SolveResult(V, True, it, history, f"converged in {it} iterations", time.perf_counter() - t0)
+            return done(V, True, it, f"converged in {it} iterations")
         if it == max_iter:
             break
-        J = jacobian(net.Ybus, Vm, Va, pv, pq)
+        t1 = time.perf_counter()
+        J = build(Vm, Va)
+        t2 = time.perf_counter()
         try:
             dx = np.linalg.solve(J, F)  # J * dx = F
         except np.linalg.LinAlgError:
-            return SolveResult(V, False, it, history, "singular Jacobian", time.perf_counter() - t0)
+            return done(V, False, it, "singular Jacobian")
+        t_jac += t2 - t1
+        t_lin += time.perf_counter() - t2
         Va[pvpq] += dx[:npvpq]
         Vm[pq] += dx[npvpq:]
-    return SolveResult(V, False, max_iter, history, f"not converged after {max_iter} iterations", time.perf_counter() - t0)
+    return done(V, False, max_iter, f"not converged after {max_iter} iterations")
 
 
 # ---------------------------------------------------------------------------
@@ -228,10 +291,10 @@ def dc_load_flow(net: Network) -> SolveResult:
         Bdc[br.t, br.t] += b
         Bdc[br.f, br.t] -= b
         Bdc[br.t, br.f] -= b
-    nonslack = np.array([i for i in range(n) if i != net.slack], dtype=int)
-    Va = np.full(n, net.va_slack)
+    nonslack = np.setdiff1d(np.arange(n), net.slack)
+    Va = net.va_ref.copy()
     if len(nonslack):
-        rhs = net.p_spec[nonslack] - Bdc[nonslack, net.slack] * net.va_slack
+        rhs = net.p_spec[nonslack] - Bdc[np.ix_(nonslack, net.slack)] @ Va[net.slack]
         try:
             Va[nonslack] = np.linalg.solve(Bdc[np.ix_(nonslack, nonslack)], rhs)
         except np.linalg.LinAlgError:
